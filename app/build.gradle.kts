@@ -288,8 +288,10 @@ tasks.register("downloadJailbreakKo") {
         val assetsDir = File("${project.projectDir}/src/main/assets")
         assetsDir.mkdirs()
         jailbreakKmis.forEach { kmi ->
+            // The downstream KernelPatch release carries the trusted_manager entry for
+            // our own applicationId, so the .ko files must come from our fork.
             val srcUrl =
-                "https://github.com/bmax121/KernelPatch/releases/download/$kernelPatchVersion/${kmi}_kernelpatch.ko"
+                "https://github.com/AndroidAppsUsedByMyself/KernelPatch/releases/download/$kernelPatchVersion/${kmi}_kernelpatch.ko"
             val destFile = File(assetsDir, "${kmi}_kernelpatch.ko")
             if (!destFile.exists()) {
                 println(" - Downloading $srcUrl to ${destFile.absolutePath}")
