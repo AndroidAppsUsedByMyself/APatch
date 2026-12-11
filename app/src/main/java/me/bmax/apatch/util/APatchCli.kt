@@ -2,6 +2,7 @@ package me.bmax.apatch.util
 
 import android.content.ContentResolver
 import android.content.Context
+import android.os.Environment
 import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
@@ -9,6 +10,7 @@ import android.provider.OpenableColumns
 import android.system.Os
 import android.util.Log
 import com.topjohnwu.superuser.CallbackList
+import com.topjohnwu.superuser.NoShellException
 import com.topjohnwu.superuser.Shell
 import com.topjohnwu.superuser.ShellUtils
 import com.topjohnwu.superuser.internal.MainShell
@@ -16,8 +18,9 @@ import com.topjohnwu.superuser.io.SuFile
 import me.bmax.apatch.APApplication
 import me.bmax.apatch.APApplication.Companion.SUPERCMD
 import me.bmax.apatch.BuildConfig
+import me.bmax.apatch.R
 import me.bmax.apatch.apApp
-import me.bmax.apatch.ui.screen.MODULE_TYPE
+import me.bmax.apatch.ui.navigation.MODULE_TYPE
 import java.io.File
 import java.util.Properties
 
@@ -27,6 +30,19 @@ private fun getKPatchPath(): String {
     return apApp.applicationInfo.nativeLibraryDir + File.separator + "libkpatch.so"
 }
 
+/** Reboot destinations offered by the reboot menus. */
+enum class RebootMode(val labelRes: Int, val reason: String) {
+    NORMAL(R.string.reboot, ""),
+    SOFT(R.string.reboot_soft, "soft_reboot"),
+    RECOVERY(R.string.reboot_recovery, "recovery"),
+    BOOTLOADER(R.string.reboot_bootloader, "bootloader"),
+    DOWNLOAD(R.string.reboot_download, "download"),
+    EDL(R.string.reboot_edl, "edl"),
+}
+
+val dataDir: String
+    get() = Environment.getDataDirectory().absolutePath
+
 class RootShellInitializer : Shell.Initializer() {
     override fun onInit(context: Context, shell: Shell): Boolean {
         shell.newJob().add("export PATH=\$PATH:/system_ext/bin:/vendor/bin").exec()
@@ -34,11 +50,21 @@ class RootShellInitializer : Shell.Initializer() {
     }
 }
 
-fun createRootShell(globalMnt: Boolean = false): Shell {
+@JvmOverloads
+fun createRootShell(globalMnt: Boolean = false, requireRoot: Boolean = false): Shell {
     Shell.enableVerboseLogging = BuildConfig.DEBUG
     val builder = Shell.Builder.create().setInitializers(RootShellInitializer::class.java)
+    fun buildShell(vararg command: String): Shell {
+        val shell = builder.build(*command)
+        if (requireRoot && (!shell.isRoot || !shell.isAlive)) {
+            shell.close()
+            throw NoShellException("Root shell is not available")
+        }
+        return shell
+    }
+
     return try {
-        builder.build(
+        buildShell(
             SUPERCMD, APApplication.superKey, "-Z", APApplication.MAGISK_SCONTEXT
         )
     } catch (e: Throwable) {
@@ -46,11 +72,11 @@ fun createRootShell(globalMnt: Boolean = false): Shell {
         return try {
             Log.e(TAG, "retry compat kpatch su")
             if (globalMnt) {
-                builder.build(
+                buildShell(
                     getKPatchPath(), APApplication.superKey, "su", "-Z", APApplication.MAGISK_SCONTEXT, "--mount-master"
                 )
             }else{
-                builder.build(
+                buildShell(
                     getKPatchPath(), APApplication.superKey, "su", "-Z", APApplication.MAGISK_SCONTEXT
                 )
             }
@@ -59,13 +85,14 @@ fun createRootShell(globalMnt: Boolean = false): Shell {
             return try {
                 Log.e(TAG, "retry su: ", e)
                 if (globalMnt) {
-                    builder.build("su","-mm")
+                    buildShell("su","-mm")
                 }else{
-                    builder.build("su")
+                    buildShell("su")
                 }
             } catch (e: Throwable) {
                 Log.e(TAG, "retry su failed: ", e)
-                return builder.build("sh")
+                if (requireRoot) throw e
+                return buildShell("sh")
             }
         }
     }
@@ -94,8 +121,48 @@ private fun createMainRootShell() : Shell {
         }
     }
 
-    MainShell.setBuilder(builder)
+    try {
+        MainShell.setBuilder(builder)
+    } catch (e: IllegalStateException) {
+        // Another thread may invoke SuFile / MainShell.get() before APatchCli
+        // finishes initializing; clear the premature MainShell singleton and
+        // install our configured builder so APatchCli.<clinit> never fails.
+        Log.w(TAG, "MainShell already initialized; resetting builder", e)
+        runCatching { resetMainShell(builder) }
+            .onFailure { Log.e(TAG, "resetMainShell failed", it) }
+    }
     return shell
+}
+
+private fun resetMainShell(builder: Shell.Builder? = null) {
+    synchronized(MainShell::class.java) {
+        val clazz = MainShell::class.java // reset MainShell
+        clazz.getDeclaredField("isInitMain").apply {
+            isAccessible = true
+            setBoolean(null, false)
+            isAccessible = false
+        }
+
+        clazz.getDeclaredField("mainShell").apply {
+            isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val arr = get(null) as Array<Any?>
+            synchronized(arr) {
+                arr[0] = null
+            }
+            isAccessible = false
+        }
+
+        clazz.getDeclaredField("mainBuilder").apply {
+            isAccessible = true
+            set(null, null)
+            isAccessible = false
+        }
+
+        if (builder != null) {
+            MainShell.setBuilder(builder)
+        }
+    }
 }
 
 object APatchCli {
@@ -108,28 +175,7 @@ object APatchCli {
     @Synchronized
     fun refresh() {
         val tmp = SHELL
-
-        val clazz = MainShell::class.java // reset MainShell
-        clazz.getDeclaredField("isInitMain").apply {
-            isAccessible = true
-            setBoolean(null, false)
-            isAccessible = false
-        }
-
-        clazz.getDeclaredField("mainShell").apply {
-            isAccessible = true
-            @Suppress("UNCHECKED_CAST")
-            val arr = get(null) as Array<Any?>
-            arr[0] = null
-            isAccessible = false
-        }
-
-        clazz.getDeclaredField("mainBuilder").apply {
-            isAccessible = true
-            set(null, null)
-            isAccessible = false
-        }
-
+        resetMainShell()
         SHELL = createMainRootShell()
         tmp.close()
     }
@@ -228,7 +274,11 @@ fun hasMetaModule(): Boolean {
 
 fun getMetaModuleImplement(): String {
     try {
-        val metaModuleProp = SuFile.open("/data/adb/metamodule/module.prop")
+        // Bind to APatchCli's root shell directly instead of triggering MainShell.get().
+        val shell = getRootShell()
+        val metaModuleProp = SuFile("/data/adb/metamodule/module.prop").apply {
+            this.shell = shell
+        }
         if (!metaModuleProp.isFile) {
             Log.i(TAG, "Meta module implement: None")
             return "None"
@@ -436,7 +486,10 @@ fun isSELinuxPermissive(): Boolean {
 
 /** Whether jailbreak mode is active (the ko has been loaded and a marker written). */
 fun isJailbreakMode(): Boolean {
-    return runCatching { SuFile(APApplication.JAILBREAK_FILE).exists() }.getOrDefault(false)
+    return runCatching {
+        val shell = getRootShell()
+        SuFile(APApplication.JAILBREAK_FILE).apply { this.shell = shell }.exists()
+    }.getOrDefault(false)
 }
 
 fun hasMagisk(): Boolean {
@@ -472,3 +525,41 @@ fun getFileNameFromUri(context: Context, uri: Uri): String? {
     return fileName
 }
 
+
+/**
+ * Lists installed system modules as JSON. Throws when the command fails so callers can
+ * distinguish "no modules" from "could not load"; a failed shell must not look like an
+ * empty list, otherwise the UI silently stops retrying.
+ */
+fun listModuleJson(): String {
+    val shell = getRootShell()
+    val out = ArrayList<String>()
+    val err = ArrayList<String>()
+    val result = shell.newJob()
+        .add("${APApplication.APD_PATH} module list")
+        .to(out, err)
+        .exec()
+    check(result.isSuccess) {
+        "apd module list failed (${result.code}): ${err.joinToString("\n").ifBlank { "no output" }}"
+    }
+    return out.joinToString("\n").ifBlank { "[]" }
+}
+
+/**
+ * Reboot that respects jailbreak mode: in jailbreak mode a full reboot would
+ * unload the runtime-loaded module, so fall back to a soft reboot instead.
+ */
+fun rebootJailbreakAware() {
+    if (isJailbreakMode()) {
+        softReboot()
+    } else {
+        reboot()
+    }
+}
+
+/** Raw `uname -r` of the running kernel, or null when it cannot be read. */
+fun getKernelRelease(): String? = runCatching { Os.uname().release }.getOrNull()
+
+fun reboot(mode: RebootMode) {
+    if (mode == RebootMode.SOFT) softReboot() else reboot(mode.reason)
+}
